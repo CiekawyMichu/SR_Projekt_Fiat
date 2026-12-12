@@ -1,6 +1,7 @@
 """OutGauge decoder and provisional Fiat 125p classic CAN protocol."""
 from dataclasses import dataclass
 import math
+import json
 import struct
 from pathlib import Path
 
@@ -26,12 +27,12 @@ LAMPS = {
     'PositionLights': 'Position / parking lights', 'LightsOn': 'Lights on (OR)',
     'LowFuel': 'Low fuel warning', 'BrakeFluidWarning': 'Brake fluid warning',
     'RearWindowHeater': 'Rear window heater', 'CheckEngine': 'Check engine',
-    'Reverse': 'Reverse lamp', 'Spare1': 'Spare 1', 'Spare2': 'Spare 2',
+    'FogLights': 'Fog lights (OR)', 'Reverse': 'Reverse lamp', 'Spare1': 'Spare 1', 'Spare2': 'Spare 2',
     'Spare3': 'Spare 3', 'Spare4': 'Spare 4',
 }
 OUTGAUGE_BITS = {'HighBeam': 1, 'ParkingBrake': 2, 'LeftIndicator': 5,
                  'RightIndicator': 6, 'OilWarning': 8, 'BatteryWarning': 9}
-DERIVED = {'Indicator', 'LightsOn'}
+DERIVED = {'Indicator', 'LightsOn', 'FogLights'}
 LIVE_LAMPS = set(OUTGAUGE_BITS) | {'Hazards', 'Reverse'}
 MANUAL_LAMPS = set(LAMPS) - DERIVED
 KNOWN = set(GAUGES) | set(LAMPS)
@@ -76,6 +77,7 @@ def make_state(manual, live=None, flash_phase=True):
         state.update(live)  # OutGauge indicators already blink; do not re-time them.
     state['Indicator'] = bool(state['LeftIndicator'] or state['RightIndicator'])
     state['LightsOn'] = bool(state['LowBeam'] or state['HighBeam'] or state['PositionLights'])
+    state['FogLights'] = bool(state['FrontFog'] or state['RearFog'])
     return state
 
 
@@ -94,33 +96,120 @@ def default_frames(state):
         Frame(0x100, struct.pack('<4H', round(state['Speed']*10), round(state['RPM']),
                                  round(state['Fuel']*10), round(state['Throttle']*10))),
         Frame(0x101, struct.pack('<2h', round(state['CoolantTemp']*10), round(state['OilTemp']*10))),
-        Frame(0x102, struct.pack('<I', sum(int(bool(state[k])) << i for i, k in enumerate(LAMPS)))),
+        Frame(0x102, struct.pack('<I', sum(int(bool(state[k])) << i for i, k in enumerate(k for k in LAMPS if k != 'FogLights')))),
     ]
 
 
+# Semantic aliases. Frame IDs, byte order, bit positions, DLC and scaling
+# are always read from the selected DBC, never from this table.
+ALIASES = {
+    'Indicators': 'Indicator',
+    'DashboardLighting': 'LightsOn',
+    'WindowHeater': 'RearWindowHeater',
+    'EngineSpeed': 'RPM',
+    'VehicleSpeed': 'Speed',
+    'FuelLevel': 'Fuel',
+    'OilTemperature': 'OilTemp',
+    'CoolantTemperature': 'CoolantTemp',
+}
+
+
+def normalize(name):
+    return ''.join(c for c in name.casefold() if c.isalnum())
+
+
 class DbcEncoder:
-    """Use any non-multiplexed classic standard-ID DBC with known signal names."""
+    """DBC-driven classic CAN encoder with editable per-signal mappings."""
     def __init__(self, path):
         import cantools
-        self.db = cantools.database.load_file(str(path), strict=True)
+        self.path = Path(path).resolve()
+        self.db = cantools.database.load_file(str(self.path), strict=True)
+        self.mapping_path = self.path.with_suffix('.mapping.json')
+        self.signals = {}
+        self.mapping = {}
+        self.clipped = []
+        self.warnings = []
+        names = {normalize(k): k for k in KNOWN}
+        names.update({normalize(k): v for k, v in ALIASES.items()})
+        ids = set()
         if not self.db.messages:
             raise ValueError('DBC contains no messages')
-        ids = set()
         for msg in self.db.messages:
             if (msg.is_extended_frame or msg.is_fd or not 0 <= msg.frame_id <= 0x7ff
                     or not 1 <= msg.length <= 8 or msg.is_multiplexed()
                     or getattr(msg, 'is_container', False) or not msg.signals):
-                raise ValueError(f'{msg.name}: use ordinary 11-bit classic CAN frames, 1–8 bytes')
+                raise ValueError(f'{msg.name}: only non-multiplexed 11-bit classic CAN, 1–8 bytes supported')
             if msg.frame_id in ids:
                 raise ValueError(f'Duplicate CAN ID {msg.frame_id:#x}')
             ids.add(msg.frame_id)
-            unknown = {s.name for s in msg.signals} - KNOWN
-            if unknown:
-                raise ValueError(f'{msg.name}: unknown signals: {", ".join(sorted(unknown))}')
+            for sig in msg.signals:
+                key = f'{msg.name}.{sig.name}'
+                self.signals[key] = sig
+                source = names.get(normalize(sig.name))
+                self.mapping[key] = source
+                if source == 'OilTemp' and sig.unit == '%':
+                    self.warnings.append(f'{key}: DBC unit is %, source is °C (no unit conversion)')
+        if self.mapping_path.exists():
+            try:
+                saved = json.loads(self.mapping_path.read_text(encoding='utf-8'))
+                if not isinstance(saved, dict):
+                    raise ValueError('Mapping must be a JSON object')
+                for key, value in saved.items():
+                    if key in self.signals:
+                        if isinstance(value, str) and value in KNOWN:
+                            self.mapping[key] = value
+                        elif isinstance(value, (int, float)) and math.isfinite(value):
+                            self.mapping[key] = value
+                        elif value is None:
+                            self.mapping[key] = None
+            except (OSError, ValueError, TypeError) as exc:
+                self.warnings.append(f'Mapping file ignored: {exc}')
+
+    def save_mapping(self):
+        self.mapping_path.write_text(json.dumps(self.mapping, indent=2), encoding='utf-8')
+
+    @property
+    def unresolved(self):
+        return [key for key, source in self.mapping.items() if source is None]
+
+    @staticmethod
+    def limits(sig):
+        # Include the actual representable range as well as declared DBC limits.
+        if sig.is_float:
+            low, high = -math.inf, math.inf
+        else:
+            raw_low = -(1 << (sig.length - 1)) if sig.is_signed else 0
+            raw_high = (1 << (sig.length - int(sig.is_signed))) - 1
+            ends = (raw_low * sig.scale + sig.offset, raw_high * sig.scale + sig.offset)
+            low, high = min(ends), max(ends)
+        if sig.minimum is not None:
+            low = max(low, sig.minimum)
+        if sig.maximum is not None:
+            high = min(high, sig.maximum)
+        if low > high:
+            raise ValueError(f'{sig.name}: invalid physical range')
+        return low, high
 
     def __call__(self, state):
-        return [Frame(m.frame_id, m.encode({s.name: state[s.name] for s in m.signals}, strict=True))
-                for m in self.db.messages]
+        if self.unresolved:
+            raise ValueError('Unmapped signals: ' + ', '.join(self.unresolved) + ' — open Signal mapping')
+        self.clipped = []
+        frames = []
+        for msg in self.db.messages:
+            values = {}
+            for sig in msg.signals:
+                key = f'{msg.name}.{sig.name}'
+                source = self.mapping[key]
+                value = state[source] if isinstance(source, str) else source
+                if not math.isfinite(value):
+                    raise ValueError(f'{key}: non-finite value')
+                low, high = self.limits(sig)
+                limited = clamp(value, low, high)
+                if limited != value:
+                    self.clipped.append(f'{sig.name}: {value:g} → {limited:g}')
+                values[sig.name] = limited
+            frames.append(Frame(msg.frame_id, msg.encode(values, strict=True)))
+        return frames
 
 
 def dbc_text():
@@ -134,7 +223,7 @@ def dbc_text():
         _, _, low, high, scale = GAUGES[key]
         lines.append(f' SG_ {key} : {i*16}|16@1- ({scale},0) [{low}|{high}] "degC" Controller')
     lines += ['', 'BO_ 258 DashboardLamps: 4 Bridge']
-    for i, key in enumerate(LAMPS):
+    for i, key in enumerate(k for k in LAMPS if k != 'FogLights'):
         lines.append(f' SG_ {key} : {i}|1@1+ (1,0) [0|1] "" Controller')
     lines += ['', 'CM_ SG_ 258 Indicator "LeftIndicator OR RightIndicator";',
               'CM_ SG_ 258 Hazards "Instantaneous hazard flash phase; inferred from both indicators in live mode";',

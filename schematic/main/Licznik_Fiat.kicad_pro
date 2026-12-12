@@ -418,13 +418,25 @@
         "uuid": "3c228dd0-cc5b-4dc6-9434-7b705847265d"
       }
     ],
-    "used_designators": "",
+    "used_designators": "#PWR1-5,J1-4,U1",
     "variants": []
   },
   "sheets": [
     [
       "3c228dd0-cc5b-4dc6-9434-7b705847265d",
       "Root"
+    ],
+    [
+      "b337d2bb-b507-4879-a276-b985adf5f598",
+      "Bulb Logic"
+    ],
+    [
+      "784ac7f0-c24e-499e-bf8a-275894d96d4f",
+      "Gauges"
+    ],
+    [
+      "c97934a6-fb19-48ac-a971-19fb414cf652",
+      "Speedometer"
     ]
   ],
   "text_variables": {},

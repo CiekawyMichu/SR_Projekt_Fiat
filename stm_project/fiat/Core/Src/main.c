@@ -54,7 +54,7 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-static uint8_t  periodic_tx = 1;
+static uint8_t  periodic_tx = 0;
 static uint8_t  tx_counter  = 0;
 static uint8_t  led_state   = 0;
 
@@ -64,10 +64,12 @@ static uint32_t last_tx_ms, last_print_ms;
 static CAN_RxHeaderTypeDef last_rxh;
 static uint8_t             last_rxd[8];
 static uint8_t             have_rx;
+static uint16_t spi_state = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
+static void spi_write(uint16_t value);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -86,6 +88,32 @@ static void led_set(uint8_t on)
 {
   led_state = on ? 1u : 0u;
   HAL_GPIO_WritePin(LD_GRN_GPIO_Port, LD_GRN_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+static void update_dashboard_lamps(
+    const struct rt16e_dashboard_lamps_t *lamps)
+{
+    uint16_t state = 0;
+
+    state |= (lamps->ac  & 1U) << 0;
+    state |= (lamps->battery_warning  & 1U) << 1;
+    state |= (lamps->brake_fluid_warning  & 1U) << 2;
+    state |= (lamps->choke  & 1U) << 3;
+    state |= (lamps->dashboard_lighting  & 1U) << 4;
+    state |= (lamps->fog_lights  & 1U) << 5;
+    state |= (lamps->high_beam  & 1U) << 6;
+    state |= (lamps->parking_brake  & 1U) << 7;
+
+    state |= (lamps->indicators  & 1U) << 8;
+    state |= (lamps->low_fuel & 1U) << 9;
+    state |= (lamps->oil_warning & 1U) << 10;
+    state |= (lamps->position_lights & 1U) << 11;
+    state |= (lamps->seatbelt_warning & 1U) << 12;
+    state |= (lamps->window_heater & 1U) << 13;
+    state |= (lamps->hazards & 1U) << 14;
+    state |= (lamps->spare1  & 1U) << 15;
+
+    spi_write(state);
 }
 
 static const char *mode_name(uint32_t m)
@@ -199,8 +227,16 @@ static void can_receive(void)
     	rt16e_gauges_unpack(&gauge_rx, rd, rh.DLC);
     	print_message_gauges(&gauge_rx);
     }
-    if (rh.IDE == CAN_ID_STD && rh.StdId == RT16E_DASHBOARD_LAMPS_FRAME_ID && rh.DLC == RT16E_DASHBOARD_LAMPS_LENGTH){
-    	uart_print("Lampki!\r\n");
+    if (rh.IDE == CAN_ID_STD &&
+        rh.StdId == RT16E_DASHBOARD_LAMPS_FRAME_ID &&
+        rh.DLC == RT16E_DASHBOARD_LAMPS_LENGTH)
+    {
+        struct rt16e_dashboard_lamps_t lamps_rx;
+        uart_print("Received lamps message\r\n");
+        if (rt16e_dashboard_lamps_unpack(&lamps_rx, rd, rh.DLC) == 0)
+        {
+            update_dashboard_lamps(&lamps_rx);
+        }
     }
   }
 }
@@ -215,6 +251,38 @@ static void print_help(void)
              "  l      CAN loopback mode (no bus needed)\r\n"
              "  s      CAN silent mode (listen only, never drives the bus)\r\n"
              "  h      this help\r\n");
+}
+
+static void spi_write(uint16_t value)
+{
+    HAL_GPIO_WritePin(GPIOE, GPIO_PIN_12, GPIO_PIN_RESET);
+
+    if (HAL_SPI_Transmit(&hspi1, (uint8_t *)&value, 1, 100)
+        != HAL_OK)
+    {
+        uart_print("SPI error\r\n");
+        return;
+    }
+
+    HAL_GPIO_WritePin(GPIOE, GPIO_PIN_12, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(GPIOE, GPIO_PIN_12, GPIO_PIN_RESET);
+
+    spi_state = value;
+}
+
+static void spi_next_bit(void)
+{
+    spi_state <<= 1;
+
+    if (spi_state == 0)
+        spi_state = 1;
+
+    spi_write(spi_state);
+
+    char buf[64];
+    snprintf(buf, sizeof(buf), "SPI: 0x%04X\r\n",
+             (unsigned int)spi_state);
+    uart_print(buf);
 }
 
 static void serial_poll(void)
@@ -249,6 +317,27 @@ static void serial_poll(void)
     case '?': print_help(); break;
     case '\r':
     case '\n': break;
+    case 'b':
+        spi_next_bit();
+        break;
+
+    case 'a':
+        spi_state = 0xFFFF;
+        spi_write(spi_state);
+        uart_print("SPI: All outputs ON\r\n");
+        break;
+
+    case 'z':
+        spi_state = 0x0000;
+        spi_write(spi_state);
+        uart_print("SPI: All outputs OFF\r\n");
+        break;
+
+    case 'r':
+        spi_state = 0x0001;
+        spi_write(spi_state);
+        uart_print("SPI: Reset to first bit\r\n");
+        break;
     default:  uart_print("unknown command, h = help\r\n"); break;
   }
 }
@@ -306,7 +395,7 @@ static void app_step(void)
 
   if (now - last_print_ms >= PRINT_PERIOD_MS) {
     last_print_ms = now;
-    //print_status();
+    print_status();
   }
 }
 
@@ -397,6 +486,7 @@ int main(void)
     last_tx_ms    = HAL_GetTick();
     last_print_ms = HAL_GetTick();
   }
+  spi_write(0x0000);
   /* USER CODE END 2 */
 
   /* Infinite loop */

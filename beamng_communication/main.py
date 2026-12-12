@@ -1,11 +1,13 @@
 """Simple Tk dashboard bridge. Run with Python 3.10 or newer."""
+from pathlib import Path
+import math
 import socket
 import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 from protocol import (GAUGES, LAMPS, DERIVED, LIVE_LAMPS, OUTGAUGE_BITS,
-                      decode_outgauge, make_state, default_frames, DbcEncoder)
+                      decode_outgauge, make_state, DbcEncoder, KNOWN)
 
 PERIOD = 50  # ms, nominal output refresh rate
 STALE = 1.0  # seconds
@@ -29,8 +31,9 @@ class App(tk.Tk):
         self.last_rx = None
         self.available = 0
         self.rx_count = self.bad_count = 0
-        self.encoder = default_frames
-        self.dbc_name = tk.StringVar(value='Built-in layout (fiat125p.dbc)')
+        self.encoder = None
+        self.default_dbc = Path(__file__).with_name('my_fiat125p_db.dbc')
+        self.dbc_name = tk.StringVar(value='No DBC loaded')
         self.udp_status = tk.StringVar(value='UDP disconnected')
         self.serial_status = tk.StringVar(value='Serial disconnected')
         self.can_status = tk.StringVar(value='CAN disconnected')
@@ -42,6 +45,7 @@ class App(tk.Tk):
         self.gauge_labels = {}
         self.lamp_leds = {}
         self.make_ui()
+        self.reset_dbc()
         self.update_mode()
         self.connect_udp()
         self.protocol('WM_DELETE_WINDOW', self.close)
@@ -65,7 +69,7 @@ class App(tk.Tk):
         self.serial_button.grid(row=1, column=4, sticky='w')
         ttk.Label(connections, textvariable=self.serial_status, wraplength=350).grid(row=1, column=5, columnspan=3, sticky='w', padx=8)
         ttk.Label(connections, text='CAN driver').grid(row=2, column=0, sticky='w')
-        ttk.Combobox(connections, textvariable=self.can_iface, values=('slcan','socketcan','pcan','gs_usb','virtual'), width=10).grid(row=2, column=1, sticky='w')
+        ttk.Combobox(connections, textvariable=self.can_iface, values=('slcan','socketcan','pcan','gs_usb','virtual','candle'), width=10).grid(row=2, column=1, sticky='w')
         entry(2, 2, 'Channel', self.can_channel)
         entry(2, 4, 'Bitrate', self.bitrate, 9)
         self.can_button = ttk.Button(connections, text='Connect', command=self.toggle_can)
@@ -77,12 +81,13 @@ class App(tk.Tk):
         ttk.Radiobutton(options, text='BeamNG live', variable=self.mode, value='live', command=self.update_mode).pack(side='left')
         ttk.Radiobutton(options, text='Manual test', variable=self.mode, value='manual', command=self.update_mode).pack(side='left', padx=12)
         ttk.Button(options, text='Load DBC…', command=self.load_dbc).pack(side='left', padx=4)
-        ttk.Button(options, text='Default DBC', command=self.reset_dbc).pack(side='left')
+        ttk.Button(options, text='Reload default', command=self.reset_dbc).pack(side='left')
+        ttk.Button(options, text='Signal mapping', command=self.edit_mapping).pack(side='left', padx=4)
         ttk.Label(options, textvariable=self.dbc_name).pack(side='left', padx=8)
 
         body = ttk.Frame(root)
         body.pack(fill='both', expand=True)
-        gauges = ttk.LabelFrame(body, text='Gauges — actual transmitted state', padding=10)
+        gauges = ttk.LabelFrame(body, text='Gauges — source state', padding=10)
         gauges.pack(side='left', fill='both', expand=True, padx=(0,8))
         for row, (key, (label, unit, low, high, step)) in enumerate(GAUGES.items()):
             ttk.Label(gauges, text=label).grid(row=row*2, column=0, sticky='w', pady=(7,0))
@@ -99,7 +104,7 @@ class App(tk.Tk):
         ttk.Button(gauges, text='All lamps OFF / reset manual', command=self.reset_manual).grid(row=12, column=0, columnspan=2, sticky='ew', pady=(12,0))
         ttk.Label(gauges, text='Manual indicators blink automatically.\nLive indicators follow the game.\nGrey controls are supplied by BeamNG.', justify='left').grid(row=13, column=0, columnspan=2, sticky='w', pady=(8,0))
 
-        lamps = ttk.LabelFrame(body, text='Dashboard lamps — switch / transmitted state', padding=8)
+        lamps = ttk.LabelFrame(body, text='Dashboard lamps — switch / source state', padding=8)
         lamps.pack(side='left', fill='both', expand=True)
         for i, (key, label) in enumerate(LAMPS.items()):
             row, col = i % 13, (i // 13)*2
@@ -195,6 +200,14 @@ class App(tk.Tk):
                 kwargs['bitrate'] = int(self.bitrate.get())
             if interface == 'gs_usb':
                 kwargs['channel'] = int(channel)
+            if interface == 'candle' and channel == 'auto':
+                devices = can.detect_available_configs('candle')
+                if len(devices) != 1:
+                    raise RuntimeError(
+                        f"Expected one CAN adapter, found {len(devices)}"
+                    )
+
+            kwargs['channel'] = devices[0]['channel']
             self.bus = can.Bus(**kwargs)
             self.can_button.configure(text='Disconnect')
             self.can_status.set('CAN connected')
@@ -213,16 +226,99 @@ class App(tk.Tk):
         path = filedialog.askopenfilename(filetypes=[('CAN database', '*.dbc'), ('All files', '*')])
         if not path:
             return
+        self.open_dbc(path)
+
+    def open_dbc(self, path):
+        # Fail closed: never transmit an old layout after an unsuccessful load.
+        self.encoder = None
+        self.dbc_name.set('No valid DBC loaded')
         try:
-            encoder = DbcEncoder(path)
-            self.encoder = encoder
-            self.dbc_name.set(path.replace('\\','/').split('/')[-1])
+            self.encoder = DbcEncoder(path)
+            self.dbc_name.set(Path(path).name)
+            if self.encoder.unresolved:
+                self.edit_mapping()
         except Exception as exc:
             messagebox.showerror('Cannot load DBC', str(exc))
 
     def reset_dbc(self):
-        self.encoder = default_frames
-        self.dbc_name.set('Built-in layout (fiat125p.dbc)')
+        self.open_dbc(self.default_dbc)
+
+    def edit_mapping(self):
+        encoder = self.encoder
+        if encoder is None:
+            messagebox.showinfo('Signal mapping', 'Load a valid DBC first.')
+            return
+        win = tk.Toplevel(self)
+        win.title('DBC signal mapping')
+        win.geometry('850x580')
+        win.transient(self)
+        win.grab_set()
+        ttk.Label(win, text='Select a signal below, then choose its BeamNG/manual source or a constant.\nUnmapped signals pause transmission. Values are physical, before DBC scaling.').pack(anchor='w', padx=10, pady=8)
+        frame = ttk.Frame(win)
+        frame.pack(fill='both', expand=True, padx=10)
+        tree = ttk.Treeview(frame, columns=('signal', 'source', 'range'), show='headings', selectmode='browse')
+        for col, title, width in [('signal', 'DBC signal', 310), ('source', 'Source / constant', 180), ('range', 'DBC physical range', 210)]:
+            tree.heading(col, text=title)
+            tree.column(col, width=width)
+        scroll = ttk.Scrollbar(frame, orient='vertical', command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right', fill='y')
+        tree.pack(side='left', fill='both', expand=True)
+        draft = dict(encoder.mapping)
+        keys = list(encoder.signals)
+        def display(value):
+            return 'UNMAPPED' if value is None else str(value) if isinstance(value, str) else f'Constant: {value:g}'
+        for i, key in enumerate(keys):
+            sig = encoder.signals[key]
+            lo, hi = encoder.limits(sig)
+            tree.insert('', 'end', iid=str(i), values=(key, display(draft[key]), f'{lo:g} … {hi:g} {sig.unit or ""}'))
+        editor = ttk.Frame(win, padding=10)
+        editor.pack(fill='x')
+        source = tk.StringVar(value='UNMAPPED')
+        constant = tk.StringVar(value='0')
+        ttk.Label(editor, text='Source').pack(side='left')
+        ttk.Combobox(editor, textvariable=source, values=['UNMAPPED', 'Constant'] + sorted(KNOWN), state='readonly', width=25).pack(side='left', padx=6)
+        ttk.Label(editor, text='Constant').pack(side='left')
+        ttk.Entry(editor, textvariable=constant, width=12).pack(side='left', padx=6)
+        def select(event=None):
+            selected = tree.selection()
+            if not selected:
+                return
+            value = draft[keys[int(selected[0])]]
+            source.set('UNMAPPED' if value is None else value if isinstance(value, str) else 'Constant')
+            if isinstance(value, (float, int)):
+                constant.set(str(value))
+        def apply():
+            selected = tree.selection()
+            if not selected:
+                return True
+            i = int(selected[0]); key = keys[i]
+            try:
+                value = None if source.get() == 'UNMAPPED' else float(constant.get()) if source.get() == 'Constant' else source.get()
+                if isinstance(value, float) and not math.isfinite(value):
+                    raise ValueError('Constant must be finite')
+            except ValueError as exc:
+                messagebox.showerror('Invalid constant', str(exc), parent=win)
+                return False
+            draft[key] = value
+            tree.set(str(i), 'source', display(value))
+            return True
+        def save():
+            if not apply():
+                return
+            encoder.mapping = dict(draft)
+            try:
+                encoder.save_mapping()
+            except OSError as exc:
+                messagebox.showwarning('Mapping not saved to disk', str(exc), parent=win)
+            win.destroy()
+        ttk.Button(editor, text='Apply to selected', command=apply).pack(side='left', padx=5)
+        tree.bind('<<TreeviewSelect>>', select)
+        if keys:
+            index = next((i for i,k in enumerate(keys) if draft[k] is None), 0)
+            tree.selection_set(str(index)); tree.see(str(index)); select()
+        ttk.Label(win, text='Apply each edited row before selecting another. Save stores mapping beside the DBC.').pack(anchor='w', padx=10)
+        ttk.Button(win, text='Save mapping', command=save).pack(pady=8)
 
     def receive_udp(self):
         if self.udp is None:
@@ -307,6 +403,8 @@ class App(tk.Tk):
             state = make_state(manual, self.live if live_mode else None, phase)
             self.show_state(state)
             try:
+                if self.encoder is None:
+                    raise ValueError('Load a valid DBC first')
                 frames = self.encoder(state)
             except Exception as exc:
                 self.preview.configure(text='—')
@@ -316,10 +414,14 @@ class App(tk.Tk):
             self.send_frames(frames)
             outputs = ', '.join(name for name, enabled in [('Serial', self.serial is not None), ('CAN', self.bus is not None)] if enabled)
             note = ''
+            if self.encoder.clipped:
+                note += ' | Clamped: ' + ', '.join(self.encoder.clipped)
+            if self.encoder.warnings:
+                note += ' | ' + '; '.join(self.encoder.warnings)
             if live_mode:
                 missing = [k for k,b in OUTGAUGE_BITS.items() if not self.available & (1 << b)]
                 if missing:
-                    note = ' | Not advertised by car: ' + ', '.join(missing)
+                    note += ' | Not advertised by car: ' + ', '.join(missing)
             self.tx_status.set((f'TX active: {outputs}, nominal 20 Hz' if outputs else 'Preview only — connect Serial or CAN to transmit') + note)
         finally:
             self.after(max(1, PERIOD - int((time.monotonic()-started)*1000)), self.tick)
