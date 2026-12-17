@@ -46,8 +46,8 @@ fiat.bin \
 all: fiat.elf secondary-outputs
 
 # Tool invocations
-fiat.elf: $(OBJS) $(USER_OBJS) C:\Users\michu\Documents\__PWR\SR_Projekt_Fiat\stm_project\fiat\STM32L476VGTX_FLASH.ld
-	arm-none-eabi-gcc -o "fiat.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m4 -T"C:\Users\michu\Documents\__PWR\SR_Projekt_Fiat\stm_project\fiat\STM32L476VGTX_FLASH.ld" --specs=nosys.specs -Wl,-Map="fiat.map" -Wl,--gc-sections -static -u_printf_float --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
+fiat.elf: $(OBJS) $(USER_OBJS) ../STM32L476VGTX_FLASH.ld
+	arm-none-eabi-gcc -o "fiat.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m4 -T"../STM32L476VGTX_FLASH.ld" --specs=nosys.specs -Wl,-Map="fiat.map" -Wl,--gc-sections -static -u_printf_float --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
 	@echo 'Finished building target: $@'
 	@echo ' '
 

@@ -44,6 +44,32 @@
 #define ID_COMMAND       0x200u   /* frame we accept: byte0 bit0 = LED     */
 #define TX_PERIOD_MS     100u
 #define PRINT_PERIOD_MS  1000u
+
+/* PWM wskaznika paliwa: TIM4_CH1 na PB6 */
+#define PWM_MAX          1000u    /* 1000 = 100.0 % wypelnienia           */
+#define PWM_STEP         50u      /* krok +/- z terminala: 5 %            */
+#define FUEL_FULL_VALUE  100.0    /* wartosc 'fuel' z CAN dla 4/4         */
+
+/* KALIBRACJA PWM: wypelnienie (w promilach) dla 0, 1/4, 1/2, 3/4, 4/4 */
+#define FUEL_DUTY_TABLE  { 500u, 575u, 650u, 800u, 1000u }
+#define PWM_FINE_STEP    10u      /* krok . / , z terminala: 1 %          */
+
+/* DAC wskaznika Wsk_3_DAC (12-bit: 0..4095, PA5 = DAC_CHANNEL_2) */
+#define WSK3_DAC_CHANNEL     DAC_CHANNEL_2
+#define WSK3_DAC_MAX         4095u
+#define WSK3_DAC_STEP        205u     /* krok ] / [ z terminala: ~5 %     */
+#define WSK3_DAC_FINE_STEP   41u      /* krok } / { z terminala: ~1 %     */
+#define WSK3_MIN_VALUE       0        /* min wartosc sygnalu CAN          */
+#define WSK3_MAX_VALUE       8191     /* max wartosc sygnalu CAN          */
+
+/* KALIBRACJA DAC: wartosci 12-bit (0..4095) dla 0%, 25%, 50%, 75%, 100% skali */
+#define WSK3_DAC_TABLE       { 0u, 1024u, 2048u, 3072u, 4095u }
+/* KALIBRACJA PWM silnika: wypelnienie (0..1000) dla 0%, 25%, 50%, 75%, 100% */
+#define MOTOR_PWM_TABLE      { 0u, 250u, 500u, 750u, 1000u }
+
+/* PWM silnika: TIM1_CH1 */
+#define MOTOR_PWM_MAX        1000u    /* 1000 = 100.0 % wypelnienia       */
+#define SPEED_FULL_VALUE  180.0
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -65,11 +91,16 @@ static CAN_RxHeaderTypeDef last_rxh;
 static uint8_t             last_rxd[8];
 static uint8_t             have_rx;
 static uint16_t spi_state = 0;
+static uint16_t fuel_duty = 0;
+static uint8_t  fuel_from_can = 1;   /* 0 = sterowanie reczne */
+
+static uint16_t wsk3_dac_val = 0;
+static uint8_t  wsk3_from_can = 1;   /* 0 = sterowanie reczne */
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
-static void spi_write(uint16_t value);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -78,6 +109,127 @@ static void spi_write(uint16_t value);
 /* USER CODE BEGIN 0 */
 
 void print_message_gauges(struct rt16e_gauges_t *data);
+static void spi_write(uint16_t value);
+
+/* TIM4 (skonfigurowany w CubeMX): 80 MHz / 4 / 1000 = 20 kHz (nieslyszalne) */
+static void fuel_pwm_init(void)
+{
+  __HAL_TIM_SET_PRESCALER(&htim4, 4 - 1);
+  __HAL_TIM_SET_AUTORELOAD(&htim4, PWM_MAX - 1);
+  __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, 0);
+  HAL_TIM_GenerateEvent(&htim4, TIM_EVENTSOURCE_UPDATE);   /* zaladuj preskaler */
+
+  if (HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_1) != HAL_OK) {
+    Error_Handler();
+  }
+}
+
+static void fuel_pwm_set(uint32_t duty)
+{
+  if (duty > PWM_MAX) duty = PWM_MAX;
+  fuel_duty = (uint16_t)duty;
+  __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, duty);
+}
+
+/* Poziom paliwa 0..1 -> wypelnienie, interpolacja miedzy punktami tabeli */
+static uint32_t fuel_level_to_duty(double level)
+{
+  printf("Setting level %f\r\n", level);
+  static const uint16_t tab[] = FUEL_DUTY_TABLE;
+  const int last = (int)(sizeof(tab) / sizeof(tab[0])) - 1;
+  double pos;
+  int i;
+
+  if (level < 0.0) level = 0.0;
+  if (level > 1.0) level = 1.0;
+
+  pos = level * last;
+  i = (int)pos;
+  if (i >= last) return tab[last];
+
+  return (uint32_t)(tab[i] + ((double)tab[i + 1] - tab[i]) * (pos - i) + 0.5);
+}
+
+/* Inicjalizacja przetwornika DAC dla wskaznika Wsk_3_DAC (PA5 = DAC_CHANNEL_2) */
+static void wsk3_dac_init(void)
+{
+  if (HAL_DAC_Start(&hdac1, WSK3_DAC_CHANNEL) != HAL_OK) {
+    Error_Handler();
+  }
+  wsk3_dac_val = 0;
+  HAL_DAC_SetValue(&hdac1, WSK3_DAC_CHANNEL, DAC_ALIGN_12B_R, wsk3_dac_val);
+}
+
+static void wsk3_dac_set(uint32_t val)
+{
+  if (val > WSK3_DAC_MAX) val = WSK3_DAC_MAX;
+  wsk3_dac_val = (uint16_t)val;
+  HAL_DAC_SetValue(&hdac1, WSK3_DAC_CHANNEL, DAC_ALIGN_12B_R, wsk3_dac_val);
+}
+
+/* Znormalizowany poziom 0..1 -> wartosc 12-bit DAC z interpolacja po tabeli */
+static uint32_t wsk3_level_to_dac(double level)
+{
+  static const uint16_t tab[] = WSK3_DAC_TABLE;
+  const int last = (int)(sizeof(tab) / sizeof(tab[0])) - 1;
+  double pos;
+  int i;
+
+  if (level < 0.0) level = 0.0;
+  if (level > 1.0) level = 1.0;
+
+  pos = level * last;
+  i = (int)pos;
+  if (i >= last) return tab[last];
+
+  return (uint32_t)(tab[i] + ((double)tab[i + 1] - tab[i]) * (pos - i) + 0.5);
+}
+
+/* Znormalizowany poziom 0..1 -> wypelnienie PWM silnika z interpolacja po tabeli */
+static uint32_t motor_level_to_pwm(double level)
+{
+  static const uint16_t tab[] = MOTOR_PWM_TABLE;
+  const int last = (int)(sizeof(tab) / sizeof(tab[0])) - 1;
+  double pos;
+  int i;
+
+  if (level < 0.0) level = 0.0;
+  if (level > 1.0) level = 1.0;
+
+  pos = level * last;
+  i = (int)pos;
+  if (i >= last) return tab[last];
+
+  return (uint32_t)(tab[i] + ((double)tab[i + 1] - tab[i]) * (pos - i) + 0.5);
+}
+
+/* TIM1_CH1: PWM silnika (80 MHz / 4 / 1000 = 20 kHz) */
+static void motor_pwm_init(void)
+{
+  __HAL_TIM_SET_PRESCALER(&htim1, 400 - 1);
+  __HAL_TIM_SET_AUTORELOAD(&htim1, MOTOR_PWM_MAX - 1);
+  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_4, 0);
+  HAL_TIM_GenerateEvent(&htim1, TIM_EVENTSOURCE_UPDATE);
+
+  if (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_4) != HAL_OK) {
+    Error_Handler();
+  }
+}
+
+static void motor_pwm_set(uint32_t duty)
+{
+  if (duty > MOTOR_PWM_MAX) duty = MOTOR_PWM_MAX;
+
+  double motor_pwm_tmp = (uint16_t)duty;
+  printf("Waluu %lu %ld\r\n", (unsigned long)motor_pwm_tmp,duty);
+  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_4, motor_pwm_tmp);
+}
+
+int _write(int file, char *ptr, int len)
+{
+  HAL_UART_Transmit(&huart2, (uint8_t *)ptr, (uint16_t)len, 50);
+  return len;
+}
 
 static void uart_print(const char *s)
 {
@@ -222,17 +374,31 @@ static void can_receive(void)
     if (rh.IDE == CAN_ID_STD && rh.StdId == ID_COMMAND && rh.DLC >= 1) {
       led_set(rd[0] & 1u);
     }
-    if (rh.IDE == CAN_ID_STD && rh.StdId == RT16E_GAUGES_FRAME_ID && rh.DLC == RT16E_GAUGES_LENGTH){
-    	struct rt16e_gauges_t gauge_rx;
-    	rt16e_gauges_unpack(&gauge_rx, rd, rh.DLC);
-    	print_message_gauges(&gauge_rx);
+
+    if (rh.IDE == CAN_ID_STD && rh.StdId == RT16E_GAUGES_FRAME_ID && rh.DLC == RT16E_GAUGES_LENGTH) {
+      struct rt16e_gauges_t gauge_rx;
+      rt16e_gauges_unpack(&gauge_rx, rd, rh.DLC);
+      print_message_gauges(&gauge_rx);
+
+      if (fuel_from_can) {
+        double fuel_level = rt16e_gauges_fuel_decode(gauge_rx.fuel) / FUEL_FULL_VALUE;
+        fuel_pwm_set(fuel_level_to_duty(fuel_level));
+      }
+
+      if (wsk3_from_can) {
+        double val = rt16e_gauges_rpm_decode(gauge_rx.rpm);
+        double rpm_level = (val - WSK3_MIN_VALUE) / (WSK3_MAX_VALUE - WSK3_MIN_VALUE);
+        wsk3_dac_set(wsk3_level_to_dac(rpm_level));
+      }
+
+      double speed_level = rt16e_gauges_speed_decode(gauge_rx.speed) / SPEED_FULL_VALUE;
+      printf("Spid %f\r\n",speed_level);
+      motor_pwm_set(motor_level_to_pwm(speed_level));
     }
-    if (rh.IDE == CAN_ID_STD &&
-        rh.StdId == RT16E_DASHBOARD_LAMPS_FRAME_ID &&
-        rh.DLC == RT16E_DASHBOARD_LAMPS_LENGTH)
+
+    if (rh.IDE == CAN_ID_STD && rh.StdId == RT16E_DASHBOARD_LAMPS_FRAME_ID && rh.DLC == RT16E_DASHBOARD_LAMPS_LENGTH)
     {
         struct rt16e_dashboard_lamps_t lamps_rx;
-        uart_print("Received lamps message\r\n");
         if (rt16e_dashboard_lamps_unpack(&lamps_rx, rd, rh.DLC) == 0)
         {
             update_dashboard_lamps(&lamps_rx);
@@ -250,6 +416,12 @@ static void print_help(void)
              "  n      CAN normal mode\r\n"
              "  l      CAN loopback mode (no bus needed)\r\n"
              "  s      CAN silent mode (listen only, never drives the bus)\r\n"
+             "  + / -  fuel PWM +5% / -5% (manual)\r\n"
+             "  . / ,  fuel PWM +1% / -1% (manual)\r\n"
+             "  g      fuel PWM controlled by CAN again\r\n"
+             "  ] / [  Wsk_3_DAC +5% / -5% (manual)\r\n"
+             "  } / {  Wsk_3_DAC +1% / -1% (manual)\r\n"
+             "  d      Wsk_3_DAC controlled by CAN again\r\n"
              "  h      this help\r\n");
 }
 
@@ -338,6 +510,52 @@ static void serial_poll(void)
         spi_write(spi_state);
         uart_print("SPI: Reset to first bit\r\n");
         break;
+
+    case '+':
+    case '-':
+    case '.':
+    case ',': {
+        char buf[48];
+        uint32_t duty = fuel_duty;
+        uint32_t step = (c == '+' || c == '-') ? PWM_STEP : PWM_FINE_STEP;
+        if (c == '+' || c == '.') duty += step;
+        else                      duty = (duty > step) ? duty - step : 0u;
+        fuel_from_can = 0;
+        fuel_pwm_set(duty);
+        snprintf(buf, sizeof(buf), "Fuel PWM: %u.%u %%\r\n",
+                 (unsigned)(fuel_duty / 10u), (unsigned)(fuel_duty % 10u));
+        uart_print(buf);
+        break;
+    }
+
+    case 'g':
+        fuel_from_can = 1;
+        uart_print("Fuel PWM: CAN control\r\n");
+        break;
+
+    case ']':
+    case '[':
+    case '}':
+    case '{': {
+        char buf[64];
+        uint32_t val = wsk3_dac_val;
+        uint32_t step = (c == ']' || c == '[') ? WSK3_DAC_STEP : WSK3_DAC_FINE_STEP;
+        if (c == ']' || c == '}') val += step;
+        else                      val = (val > step) ? val - step : 0u;
+        wsk3_from_can = 0;
+        wsk3_dac_set(val);
+        uint32_t mv = (wsk3_dac_val * 3300u) / WSK3_DAC_MAX;
+        snprintf(buf, sizeof(buf), "Wsk_3_DAC: %u / 4095 (%lu mV)\r\n",
+                 (unsigned)wsk3_dac_val, (unsigned long)mv);
+        uart_print(buf);
+        break;
+    }
+
+    case 'd':
+        wsk3_from_can = 1;
+        uart_print("Wsk_3_DAC: CAN control\r\n");
+        break;
+
     default:  uart_print("unknown command, h = help\r\n"); break;
   }
 }
@@ -349,12 +567,13 @@ static void print_status(void)
   int n;
 
   snprintf(buf, sizeof(buf),
-           "[%s] queued=%lu sent=%lu aborted=%lu full=%lu rx=%lu free=%lu led=%u\r\n",
+           "[%s] queued=%lu sent=%lu aborted=%lu full=%lu rx=%lu free=%lu led=%u dac=%u\r\n",
            mode_name(hcan1.Init.Mode),
            (unsigned long)n_queued, (unsigned long)n_sent, (unsigned long)n_aborted,
            (unsigned long)n_full, (unsigned long)n_rx,
            (unsigned long)HAL_CAN_GetTxMailboxesFreeLevel(&hcan1),
-           (unsigned)led_state);
+           (unsigned)led_state,
+           (unsigned)wsk3_dac_val);
   uart_print(buf);
 
   snprintf(buf, sizeof(buf), "     TEC=%lu REC=%lu LEC=%lu%s%s\r\n",
@@ -413,16 +632,11 @@ void print_message_gauges(struct rt16e_gauges_t *data){
 	snprintf(buf, sizeof(buf), "Fuel:%f\r\nOil temp: %f\r\nRpm: %f\r\nSpeed: %f\r\n",dec[0],dec[1],dec[2],dec[3]);
 	uart_print("Received Gauge data:\r\n");
 	uart_print(buf);
-
-
 }
 
-
-
 // ------------------------------------------------------------------------------------------------ //
 // ------------------------------------------------------------------------------------------------ //
 // ------------------------------------------------------------------------------------------------ //
-
 
 /* USER CODE END 0 */
 
@@ -461,6 +675,9 @@ int main(void)
   MX_TIM1_Init();
   MX_TIM4_Init();
   /* USER CODE BEGIN 2 */
+  fuel_pwm_init();
+  wsk3_dac_init();
+  motor_pwm_init();
   {
     char buf[96];
 

@@ -68,10 +68,10 @@ void HAL_DAC_MspInit(DAC_HandleTypeDef* dacHandle)
     /**DAC1 GPIO Configuration
     PA5     ------> DAC1_OUT2
     */
-    GPIO_InitStruct.Pin = Wsk_3_Pin;
+    GPIO_InitStruct.Pin = Wsk_3_DAC_Pin;
     GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
-    HAL_GPIO_Init(Wsk_3_GPIO_Port, &GPIO_InitStruct);
+    HAL_GPIO_Init(Wsk_3_DAC_GPIO_Port, &GPIO_InitStruct);
 
   /* USER CODE BEGIN DAC1_MspInit 1 */
 
@@ -93,7 +93,7 @@ void HAL_DAC_MspDeInit(DAC_HandleTypeDef* dacHandle)
     /**DAC1 GPIO Configuration
     PA5     ------> DAC1_OUT2
     */
-    HAL_GPIO_DeInit(Wsk_3_GPIO_Port, Wsk_3_Pin);
+    HAL_GPIO_DeInit(Wsk_3_DAC_GPIO_Port, Wsk_3_DAC_Pin);
 
   /* USER CODE BEGIN DAC1_MspDeInit 1 */
 

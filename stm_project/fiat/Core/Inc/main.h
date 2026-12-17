@@ -58,8 +58,8 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
-#define Wsk_3_Pin GPIO_PIN_5
-#define Wsk_3_GPIO_Port GPIOA
+#define Wsk_3_DAC_Pin GPIO_PIN_5
+#define Wsk_3_DAC_GPIO_Port GPIOA
 #define LD_RED_Pin GPIO_PIN_2
 #define LD_RED_GPIO_Port GPIOB
 #define LD_GRN_Pin GPIO_PIN_8
@@ -78,10 +78,10 @@ void Error_Handler(void);
 #define USART_TX_GPIO_Port GPIOD
 #define USART_RX_Pin GPIO_PIN_6
 #define USART_RX_GPIO_Port GPIOD
-#define Wsk_2_Pin GPIO_PIN_6
-#define Wsk_2_GPIO_Port GPIOB
-#define Wsk_1_Pin GPIO_PIN_7
-#define Wsk_1_GPIO_Port GPIOB
+#define Wsk_2_PWM_Pin GPIO_PIN_6
+#define Wsk_2_PWM_GPIO_Port GPIOB
+#define Wsk_1_PWM_Pin GPIO_PIN_7
+#define Wsk_1_PWM_GPIO_Port GPIOB
 /* USER CODE BEGIN Private defines */
 
 /* USER CODE END Private defines */
